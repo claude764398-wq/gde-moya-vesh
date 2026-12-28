@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Где моя вещь? — облачный каталог</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://unpkg.com/html5-qrcode"></script>
+<style>
+:root{--bg:#101820;--panel:#192630;--text:#f2f5f7;--muted:#a9b7c2;--accent:#65d6a5;--line:#344754}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px system-ui,-apple-system,sans-serif}
+main{max-width:900px;margin:auto;padding:18px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin:12px 0}
+h1{font-size:25px;margin:4px 0}h2{font-size:19px;margin:4px 0 12px}.muted,small{color:var(--muted)}
+input,textarea,select,button{font:inherit;border-radius:10px;padding:11px;border:1px solid var(--line);background:#0d151c;color:var(--text);width:100%;margin:5px 0}
+button{background:var(--accent);color:#082116;font-weight:700;border:0;cursor:pointer}button.secondary{background:#263945;color:var(--text)}button.danger{background:#8c3944;color:white}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px}.row{display:flex;gap:8px;align-items:center}.row button{width:auto}.item{border:1px solid var(--line);border-radius:12px;padding:12px;margin:8px 0}.item h3{margin:0 0 5px}.item .row{justify-content:flex-end}.hidden{display:none!important}#qrbox{background:white;padding:12px;display:inline-block}#reader{max-width:420px;margin:auto}
+</style>
+</head>
+<body><main>
+<header class="panel"><h1>📦 Где моя вещь?</h1><p class="muted">Облачный каталог с аккаунтом и синхронизацией между устройствами.</p><div id="status">Не подключено к облаку</div></header>
+<section class="panel" id="setup">
+<h2>1. Подключить облачную базу Supabase</h2>
+<p class="muted">Создай бесплатный проект на supabase.com. В Project Settings → API скопируй Project URL и anon/public key, вставь сюда. Эти настройки сохранятся в этом браузере.</p>
+<input id="sburl" placeholder="Supabase Project URL, например https://xxxx.supabase.co">
+<input id="sbkey" placeholder="Supabase anon/public key">
+<button onclick="saveConfig()">Подключить</button>
+<details><summary>SQL для создания таблицы и защиты данных</summary>
+<p>В Supabase открой SQL Editor → New query, вставь и выполни этот SQL:</p>
+<pre style="white-space:pre-wrap;color:#b8f5d2">create table if not exists public.items (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  name text not null,
+  place text default '',
+  category text default '',
+  description text default '',
+  created_at timestamptz default now()
+);
+alter table public.items enable row level security;
+create policy "Users manage own items" on public.items
+for all to authenticated
+using (auth.uid() = user_id)
+with check (auth.uid() = user_id);</pre>
+</details>
+</section>
+<section class="panel hidden" id="auth">
+<h2>2. Войти или создать аккаунт</h2>
+<input id="email" type="email" placeholder="Email">
+<input id="password" type="password" placeholder="Пароль (от 6 символов)">
+<div class="row"><button onclick="signUp()">Регистрация</button><button class="secondary" onclick="signIn()">Войти</button></div>
+<p class="muted">Подтверди email, если Supabase попросит. Затем войди.</p>
+</section>
+<section class="panel hidden" id="catalog">
+<div class="row"><h2 style="flex:1">Мои вещи</h2><button class="secondary" onclick="logout()">Выйти</button></div>
+<div class="muted" id="who"></div>
+<h2>Добавить вещь</h2>
+<div class="grid"><input id="name" placeholder="Название (например, зимняя одежда)"><input id="place" placeholder="Где лежит (например, коробка 4)"><input id="category" placeholder="Категория"><input id="desc" placeholder="Описание / заметки"></div>
+<button onclick="addItem()">Сохранить в облако</button>
+<input id="search" placeholder="Поиск по названию, месту или описанию" oninput="render()">
+<div id="items"></div>
+<hr style="border-color:var(--line)">
+<h2>QR-код вещи</h2><p class="muted">Выбери «QR» у записи, чтобы сделать этикетку. QR содержит ID записи; открыть запись можно после входа в аккаунт и загрузки каталога.</p>
+<div id="qrbox" class="hidden"><div id="qrcode"></div><div id="qrlabel" style="color:#111;text-align:center;margin-top:8px"></div><button onclick="window.print()">Печать QR</button></div>
+<h2>Сканировать QR</h2><button class="secondary" onclick="startScan()">Включить камеру для сканирования</button><div id="reader"></div><div id="scanresult"></div>
+</section>
+<footer class="panel muted"><small>Синхронизация идёт через Supabase. Доступ к записям ограничен аккаунтом пользователя. Не публикуй anon key с отключёнными RLS-политиками.</small></footer>
+</main>
+<script>
+let sb=null,user=null,items=[];
+const $=id=>document.getElementById(id);
+function saveConfig(){let url=$('sburl').value.trim(),key=$('sbkey').value.trim();if(!url||!key){alert('Введи URL и anon key');return}localStorage.setItem('sburl',url);localStorage.setItem('sbkey',key);init();}
+async function init(){let url=localStorage.getItem('sburl'),key=localStorage.getItem('sbkey');if(url&&key){$('sburl').value=url;$('sbkey').value=key;sb=supabase.createClient(url,key);$('auth').classList.remove('hidden');$('status').textContent='Облачная база подключена. Войди или зарегистрируйся.';let {data}=await sb.auth.getSession();if(data.session){user=data.session.user;await loadItems();showCatalog();}}}
+async function signUp(){if(!sb)return alert('Сначала подключи Supabase');let {data,error}=await sb.auth.signUp({email:$('email').value,password:$('password').value});if(error)return alert(error.message);alert(data.session?'Аккаунт создан!':'Проверь почту для подтверждения регистрации, затем войди.');}
+async function signIn(){if(!sb)return alert('Сначала подключи Supabase');let {data,error}=await sb.auth.signInWithPassword({email:$('email').value,password:$('password').value});if(error)return alert(error.message);user=data.user;await loadItems();showCatalog();}
+async function logout(){await sb.auth.signOut();user=null;items=[];$('catalog').classList.add('hidden');$('auth').classList.remove('hidden');$('status').textContent='Вышел из аккаунта';}
+function showCatalog(){$('auth').classList.add('hidden');$('catalog').classList.remove('hidden');$('status').textContent='Синхронизация включена';$('who').textContent='Вошли: '+user.email;render();}
+async function loadItems(){let {data,error}=await sb.from('items').select('*').order('created_at',{ascending:false});if(error){alert('Ошибка загрузки: '+error.message);return}items=data||[];}
+async function addItem(){let name=$('name').value.trim();if(!name)return alert('Введи название вещи');let {error}=await sb.from('items').insert({user_id:user.id,name,place:$('place').value,category:$('category').value,description:$('desc').value});if(error)return alert(error.message);$('name').value=$('place').value=$('category').value=$('desc').value='';await loadItems();render();}
+async function delItem(id){if(!confirm('Удалить эту запись?'))return;let {error}=await sb.from('items').delete().eq('id',id);if(error)return alert(error.message);await loadItems();render();}
+function qrItem(id){let it=items.find(x=>x.id===id);$('qrbox').classList.remove('hidden');$('qrcode').innerHTML='';new QRCode($('qrcode'),{text:'WHEREITEM:'+id,width:180,height:180});$('qrlabel').textContent=it.name+' — '+it.place;window.scrollTo({top:$('qrbox').offsetTop,behavior:'smooth'});}
+function render(){let q=($('search').value||'').toLowerCase();$('items').innerHTML=items.filter(x=>(x.name+' '+x.place+' '+x.category+' '+x.description).toLowerCase().includes(q)).map(x=>`<div class="item"><h3>${esc(x.name)}</h3><div>${esc(x.place||'Место не указано')} · ${esc(x.category||'Без категории')}</div><p>${esc(x.description||'')}</p><div class="row"><button class="secondary" onclick="qrItem('${x.id}')">QR</button><button class="danger" onclick="delItem('${x.id}')">Удалить</button></div></div>`).join('')||'<p class="muted">Записей пока нет.</p>';}
+function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+let scanner=null;async function startScan(){if(!user)return alert('Сначала войди в аккаунт');try{scanner=new Html5Qrcode('reader');await scanner.start({facingMode:'environment'},{fps:10,qrbox:250},async text=>{if(text.startsWith('WHEREITEM:')){let id=text.slice(10),it=items.find(x=>x.id===id);$('scanresult').textContent=it?`Найдено: ${it.name} — ${it.place}`:'QR считан, но запись не найдена в текущем аккаунте.';await scanner.stop();}else $('scanresult').textContent='Считано: '+text;},()=>{});}catch(e){alert('Не удалось запустить камеру. Открой сайт по HTTPS и разреши доступ к камере. '+e);}}
+window.addEventListener('load',init);
+</script>
+<style>@media print{body *{visibility:hidden!important}#qrbox,#qrbox *{visibility:visible!important}#qrbox{position:absolute;left:0;top:0;background:white!important;color:#111!important}#qrbox button{display:none!important}}</style>
+</body></html>
